@@ -140,9 +140,14 @@
   .sync-status { font-size: 12px; color: var(--text-muted); text-align: center; padding: 8px; }
   .auth-toggle { font-size: 14px; color: var(--text-muted); margin-top: 16px; cursor: pointer; }
   .auth-toggle span { color: var(--text); font-weight: 500; text-decoration: underline; }
+  /* NEW: big red warning banner when saving fails */
+  #errBanner { display: none; position: fixed; top: 0; left: 0; right: 0; z-index: 300; background: var(--danger); color: #fff; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; font-size: 14px; text-align: center; }
 </style>
 </head>
 <body>
+
+<!-- NEW: warning banner shown when a save fails -->
+<div id="errBanner"></div>
 
 <!-- AUTH / SETUP SCREEN -->
 <div class="screen active" id="authScreen">
@@ -164,6 +169,8 @@
       <div class="auth-toggle" id="authToggle" onclick="toggleAuthMode()">
         Already have an account? <span>Sign in</span>
       </div>
+      <!-- NEW: forgot password link (only shown in Sign in mode) -->
+      <div class="auth-toggle" id="forgotLink" style="display:none" onclick="forgotPassword()"><span>Forgot password?</span></div>
     </div>
   </div>
 </div>
@@ -316,6 +323,12 @@
     <div style="font-size:13px;color:var(--danger);min-height:18px;margin-bottom:12px;" id="parentPinChangeError"></div>
     <button class="btn btn-secondary" onclick="changeParentPin()">Update parent PIN</button>
 
+    <!-- NEW: backup buttons -->
+    <div class="section-label" style="margin-top:28px;">Backup</div>
+    <button class="btn btn-secondary" onclick="exportBackup()">Download backup</button>
+    <button class="btn btn-secondary" onclick="document.getElementById('importFile').click()">Restore from backup</button>
+    <input type="file" id="importFile" accept=".json" style="display:none" onchange="importBackup(this)">
+
     <div style="margin-top:32px;">
       <button class="btn btn-danger" onclick="signOut()">Sign out</button>
     </div>
@@ -404,7 +417,8 @@
 
 <script>
 // ══════════════════════════════════════
-// FIREBASE CONFIG – PASTE YOURS HERE
+// FIREBASE CONFIG
+// !! Replace PASTE_YOUR_API_KEY_HERE (keep the quotes) with your real apiKey !!
 // ══════════════════════════════════════
 const firebaseConfig = {
     apiKey: "AIzaSyC0BmZh4gbIj4NzhOgvwI9qUfZ0MeP-Bqc",
@@ -436,7 +450,7 @@ var kidPinBuffer = '';
 var parentPinBuffer = '';
 var alarmTimerId = null;
 var isSignUpMode = true;
-var isSaving = false;
+var loaded = false;          // NEW: true only after real data has been loaded from the cloud
 var wakeLock = null;
 var notificationPermissionAsked = false;
 
@@ -447,8 +461,8 @@ firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
 const db = firebase.firestore();
 
-// Enable offline persistence
-db.enablePersistence().catch(err => {
+// Enable offline persistence (CHANGED: allows several tabs/windows)
+db.enablePersistence({ synchronizeTabs: true }).catch(err => {
   if (err.code === 'failed-precondition') {
     console.log('Persistence failed: multiple tabs open');
   } else if (err.code === 'unimplemented') {
@@ -468,6 +482,7 @@ auth.onAuthStateChanged(user => {
   } else {
     currentUser = null;
     familyRef = null;
+    loaded = false;
     if (unsubscribe) { unsubscribe(); unsubscribe = null; }
     showScreen('authScreen');
   }
@@ -483,12 +498,15 @@ function toggleAuthMode() {
     ? 'Already have an account? <span>Sign in</span>'
     : 'Need an account? <span>Create one</span>';
   getEl('authError').textContent = '';
+  // NEW: only show "Forgot password?" in sign-in mode
+  getEl('forgotLink').style.display = isSignUpMode ? 'none' : 'block';
 }
 
 function handleAuth() {
   const email = getEl('authEmail').value.trim();
   const password = getEl('authPassword').value;
   const err = getEl('authError');
+  err.style.color = 'var(--danger)';   // NEW: reset color (forgot-password messages can turn it green)
   err.textContent = '';
 
   if (!email || !password) {
@@ -515,11 +533,31 @@ function handleAuth() {
     .catch(e => {
       let msg = e.message;
       if (e.code === 'auth/email-already-in-use') msg = 'That email is already registered. Try signing in.';
-      if (e.code === 'auth/wrong-password' || e.code === 'auth/user-not-found') msg = 'Incorrect email or password.';
+      if (e.code === 'auth/wrong-password' || e.code === 'auth/user-not-found' || e.code === 'auth/invalid-credential') msg = 'Incorrect email or password.';
       if (e.code === 'auth/invalid-email') msg = 'Please enter a valid email.';
       err.textContent = msg;
       btn.disabled = false;
       btn.textContent = isSignUpMode ? 'Create account' : 'Sign in';
+    });
+}
+
+// NEW: forgot password
+function forgotPassword() {
+  const email = getEl('authEmail').value.trim();
+  const err = getEl('authError');
+  if (!email) {
+    err.style.color = 'var(--danger)';
+    err.textContent = 'Type your email above first, then tap Forgot password.';
+    return;
+  }
+  auth.sendPasswordResetEmail(email)
+    .then(() => {
+      err.style.color = 'var(--green)';
+      err.textContent = 'If that email has an account, a reset link is on its way. Check spam too.';
+    })
+    .catch(e => {
+      err.style.color = 'var(--danger)';
+      err.textContent = e.code === 'auth/invalid-email' ? 'Please enter a valid email.' : e.message;
     });
 }
 
@@ -530,20 +568,21 @@ function signOut() {
 }
 
 // ══════════════════════════════════════
-// REAL-TIME LISTENER
+// REAL-TIME LISTENER + SAVING  (CHANGED)
 // ══════════════════════════════════════
 function startListening() {
   if (unsubscribe) unsubscribe();
+  loaded = false;
 
-  unsubscribe = familyRef.onSnapshot(snap => {
+  unsubscribe = familyRef.onSnapshot({ includeMetadataChanges: true }, snap => {
     if (!snap.exists) {
-      // First time – create the document
-      familyRef.set({
-        kids: [],
-        activeTimers: [],
-        parentPin: '0000',
-        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-      });
+      // Only create a brand-new blank record if the SERVER confirms there is none.
+      // (A blank result from the local cache must never overwrite real data.)
+      if (!snap.metadata.fromCache) {
+        familyRef.set({ kids: [], activeTimers: [], parentPin: '0000' }, { merge: true });
+      } else {
+        updateSyncStatus('Waiting for connection…');
+      }
       return;
     }
 
@@ -551,6 +590,7 @@ function startListening() {
     state.kids = data.kids || [];
     state.activeTimers = data.activeTimers || [];
     state.parentPin = data.parentPin || '0000';
+    loaded = true;
 
     // Re-render whatever screen is currently visible
     const active = document.querySelector('.screen.active');
@@ -563,16 +603,19 @@ function startListening() {
     }
 
     ensureTimerLoop();
-    updateSyncStatus('Synced');
+    updateSyncStatus(
+      snap.metadata.hasPendingWrites ? 'Saving…' :
+      (snap.metadata.fromCache ? 'Offline – will sync' : 'Synced')
+    );
   }, err => {
     console.error(err);
-    updateSyncStatus('Sync error');
+    updateSyncStatus('Sync error: ' + (err.code || err.message), true);
   });
 }
 
 function saveState() {
-  if (!familyRef || isSaving) return;
-  isSaving = true;
+  if (!familyRef) return;
+  if (!loaded) { updateSyncStatus('Not connected yet', true); return; }
   updateSyncStatus('Saving…');
 
   familyRef.set({
@@ -581,20 +624,59 @@ function saveState() {
     parentPin: state.parentPin,
     updatedAt: firebase.firestore.FieldValue.serverTimestamp()
   }, { merge: true })
-  .then(() => {
-    isSaving = false;
-    updateSyncStatus('Synced');
-  })
+  .then(() => updateSyncStatus('Synced'))
   .catch(err => {
     console.error(err);
-    isSaving = false;
-    updateSyncStatus('Save failed');
+    updateSyncStatus('Save failed: ' + (err.code || err.message), true);
   });
 }
 
-function updateSyncStatus(text) {
+function updateSyncStatus(text, bad) {
   const el = getEl('syncStatus');
-  if (el) el.textContent = text;
+  if (el) { el.textContent = text; el.style.color = bad ? 'var(--danger)' : ''; }
+  const b = getEl('errBanner');
+  if (b) {
+    if (bad) { b.textContent = '⚠️ ' + text + ' — changes are NOT saved'; b.style.display = 'block'; }
+    else { b.style.display = 'none'; }
+  }
+}
+
+// ══════════════════════════════════════
+// BACKUP / RESTORE  (NEW)
+// ══════════════════════════════════════
+function exportBackup() {
+  const data = JSON.stringify({
+    exportedAt: new Date().toISOString(),
+    kids: state.kids,
+    activeTimers: state.activeTimers,
+    parentPin: state.parentPin
+  }, null, 2);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+  a.download = 'screen-time-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+  a.click();
+}
+
+function importBackup(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const r = new FileReader();
+  r.onload = () => {
+    try {
+      const d = JSON.parse(r.result);
+      if (!Array.isArray(d.kids)) throw new Error('bad file');
+      if (!confirm('Replace all current data with this backup?')) { input.value = ''; return; }
+      state.kids = d.kids;
+      state.activeTimers = d.activeTimers || [];
+      state.parentPin = d.parentPin || state.parentPin;
+      saveState();
+      renderParentDashboard();
+    } catch (e) {
+      alert("That file doesn't look like a backup.");
+    }
+    input.value = '';
+  };
+  r.readAsText(file);
 }
 
 // ══════════════════════════════════════
@@ -1332,7 +1414,10 @@ function injectManifest() {
 // ══════════════════════════════════════
 window.handleAuth = handleAuth;
 window.toggleAuthMode = toggleAuthMode;
+window.forgotPassword = forgotPassword;
 window.signOut = signOut;
+window.exportBackup = exportBackup;
+window.importBackup = importBackup;
 window.goHome = goHome;
 window.openParentLock = openParentLock;
 window.openAddKid = openAddKid;
@@ -1370,6 +1455,9 @@ injectManifest();
     if (e.target === this) this.classList.remove('open');
   });
 });
+
+// NEW: start on "Sign in" instead of "Create account" so a second empty account isn't made by accident
+toggleAuthMode();
 </script>
 </body>
 </html>
